@@ -179,18 +179,26 @@ export class GraphClientError extends Error {
    * Include this when filing support issues or searching Azure logs.
    */
   readonly requestId: string | undefined;
+  /**
+   * Seconds to wait before the next attempt, parsed from the Retry-After
+   * response header. Only present on 429 responses where Graph provides the
+   * header. Callers can use this to schedule a retry without guessing.
+   */
+  readonly retryAfterSeconds: number | undefined;
 
   constructor(
     message: string,
     graphCode: string,
     statusCode: number,
-    requestId?: string
+    requestId?: string,
+    retryAfterSeconds?: number
   ) {
     super(message);
     this.name = 'GraphClientError';
     this.graphCode = graphCode;
     this.statusCode = statusCode;
     this.requestId = requestId;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -214,6 +222,16 @@ export class GraphClientError extends Error {
  */
 async function parseGraphError(response: Response): Promise<GraphClientError> {
   const statusCode = response.status;
+
+  // Read Retry-After before consuming the body. The header value is a decimal
+  // integer number of seconds when Graph sets it (not an HTTP-date). We reject
+  // anything that isn't a plain integer string to avoid NaN propagating.
+  const retryAfterRaw = response.headers.get('Retry-After');
+  const retryAfterSeconds =
+    retryAfterRaw !== null && /^\d+$/.test(retryAfterRaw.trim())
+      ? parseInt(retryAfterRaw.trim(), 10)
+      : undefined;
+
   let rawText = '';
 
   try {
@@ -223,7 +241,9 @@ async function parseGraphError(response: Response): Promise<GraphClientError> {
     return new GraphClientError(
       `HTTP ${statusCode} (response body could not be read)`,
       'UnknownError',
-      statusCode
+      statusCode,
+      undefined,
+      retryAfterSeconds
     );
   }
 
@@ -234,7 +254,7 @@ async function parseGraphError(response: Response): Promise<GraphClientError> {
 
     if (errorBody && typeof errorBody.message === 'string') {
       const requestId = errorBody.innerError?.['request-id'];
-      const hint = buildHint(statusCode, errorBody.code);
+      const hint = buildHint(statusCode, errorBody.code, retryAfterSeconds);
 
       const fullMessage = [
         `Graph API error [${errorBody.code ?? 'UnknownCode'}] (HTTP ${statusCode}): ${errorBody.message}`,
@@ -248,7 +268,8 @@ async function parseGraphError(response: Response): Promise<GraphClientError> {
         fullMessage,
         errorBody.code ?? 'UnknownCode',
         statusCode,
-        requestId
+        requestId,
+        retryAfterSeconds
       );
     }
   } catch {
@@ -259,15 +280,24 @@ async function parseGraphError(response: Response): Promise<GraphClientError> {
   return new GraphClientError(
     `Graph API error (HTTP ${statusCode}): ${rawText || '(empty body)'}`,
     'UnknownError',
-    statusCode
+    statusCode,
+    undefined,
+    retryAfterSeconds
   );
 }
 
 /**
  * Returns an actionable hint string for common Graph error status codes,
  * or undefined when no canned hint applies.
+ *
+ * @param retryAfterSeconds - Parsed from the Retry-After response header;
+ *   only relevant for 429 responses. Undefined when the header was absent.
  */
-function buildHint(statusCode: number, graphCode: string | undefined): string | undefined {
+function buildHint(
+  statusCode: number,
+  graphCode: string | undefined,
+  retryAfterSeconds: number | undefined
+): string | undefined {
   if (statusCode === 401) {
     return 'Hint: Access token is invalid or expired. Run: npm run login';
   }
@@ -275,7 +305,11 @@ function buildHint(statusCode: number, graphCode: string | undefined): string | 
     return 'Hint: Insufficient permissions. Verify Mail.Send is granted in your Azure app registration.';
   }
   if (statusCode === 429) {
-    return 'Hint: Request was throttled. Wait a moment before retrying.';
+    // Surface the exact wait time when Graph provides it — far more useful
+    // than a generic "wait a moment" that gives no guidance on duration.
+    return retryAfterSeconds !== undefined
+      ? `Hint: Request throttled by Microsoft Graph. Retry after ${retryAfterSeconds} second${retryAfterSeconds === 1 ? '' : 's'}.`
+      : 'Hint: Request throttled by Microsoft Graph. Wait a moment before retrying.';
   }
   if (statusCode === 400 && graphCode === 'MailboxNotEnabledForRESTAPI') {
     return 'Hint: The UNC mailbox is not enabled for Graph API access. Contact UNC IT.';

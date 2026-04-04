@@ -17,7 +17,6 @@ import {
   buildRecipients,
   buildAttachment,
   GraphMessage,
-  GraphClientError,
 } from './graph/graphClient';
 
 // =============================================================================
@@ -330,25 +329,46 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
 
     if (draft.attachmentPath) {
-      const fileBuffer = readFileSync(draft.attachmentPath);
+      // The path was resolved and validated at compose time, but the file can
+      // be moved or deleted in the window between compose and send. We catch
+      // the OS error here and replace it with an actionable message that
+      // names the file and tells the user exactly what to do next.
+      let fileBuffer: Buffer;
+      try {
+        fileBuffer = readFileSync(draft.attachmentPath);
+      } catch (err) {
+        const fsCode = (err as NodeJS.ErrnoException).code;
+        if (fsCode === 'ENOENT') {
+          throw new Error(
+            `Attachment no longer exists at the path recorded during compose:\n` +
+              `  "${draft.attachmentPath}"\n` +
+              'The file may have been moved or deleted. ' +
+              'Call compose_email again with the current path.'
+          );
+        }
+        if (fsCode === 'EACCES') {
+          throw new Error(
+            `Permission denied reading attachment at send time:\n` +
+              `  "${draft.attachmentPath}"\n` +
+              'Check file permissions, then call compose_email again.'
+          );
+        }
+        throw new Error(
+          `Failed to read attachment "${draft.attachmentPath}": ${String(err)}`
+        );
+      }
       const contentBytes = fileBuffer.toString('base64');
       message.attachments = [
         buildAttachment(basename(draft.attachmentPath), contentBytes),
       ];
     }
 
-    // Submit to Graph. Catch GraphClientError to surface structured detail;
-    // other errors (network failures) propagate as-is.
-    try {
-      await sendMail(message);
-    } catch (err) {
-      if (err instanceof GraphClientError) {
-        // The message already contains code, status, hint, and request-id.
-        // Re-throw so the MCP client sees the full structured description.
-        throw err;
-      }
-      throw err;
-    }
+    // GraphClientError carries statusCode, graphCode, retryAfterSeconds, and
+    // requestId — all already formatted into its message string by graphClient.
+    // Plain errors (token refresh failure, network error) carry their own
+    // messages. Either way, letting them propagate gives the MCP client the
+    // full description without any lossy re-wrapping.
+    await sendMail(message);
 
     // Only mutate state after a confirmed send — if Graph throws, the draft
     // stays in the Map so the user can retry.

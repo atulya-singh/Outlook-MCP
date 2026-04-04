@@ -211,8 +211,10 @@ function waitForAuthCode(expectedState: string): Promise<string> {
       if (err.code === 'EADDRINUSE') {
         reject(
           new Error(
-            `Port ${config.redirectPort} is already in use. ` +
-              'Stop any other process using it and try again.'
+            `OAuth callback port ${config.redirectPort} is already in use.\n` +
+              `  Find what is holding it:  lsof -i :${config.redirectPort}\n` +
+              `  Use a different port:     add REDIRECT_PORT=3334 to your .env\n` +
+              `  (Remember to update the redirect URI in your Azure app registration to match.)`
           )
         );
       } else {
@@ -335,14 +337,42 @@ export async function refreshAccessToken(tokens: TokenSet): Promise<TokenSet> {
 
   if (!response.ok) {
     const body = await response.text();
-    // 400 with "invalid_grant" means the refresh token has been revoked.
-    if (response.status === 400 && body.includes('invalid_grant')) {
+
+    // Microsoft uses several error codes when interactive re-authentication is
+    // required. All three mean the stored tokens can no longer be used silently:
+    //   invalid_grant      — refresh token expired, revoked, or invalidated
+    //                        (e.g. password change, admin token revocation)
+    //   consent_required   — a new permission scope requires user consent
+    //   interaction_required — MFA, Terms of Use, or conditional access policy
+    const requiresRelogin =
+      body.includes('invalid_grant') ||
+      body.includes('consent_required') ||
+      body.includes('interaction_required');
+
+    if (response.status === 400 && requiresRelogin) {
+      // Clear the stale tokens so the next login() call starts fresh rather
+      // than looping on the same unusable refresh token.
       await clearTokens();
       throw new Error(
-        'Refresh token has been revoked or expired. Run: npm run login'
+        'Session expired or consent was revoked — interactive login required.\n' +
+          'Run: npm run login\n' +
+          'If the problem persists, verify the app still has the required ' +
+          'permissions in your Azure portal registration.'
       );
     }
-    throw new Error(`Token refresh failed (${response.status}): ${body}`);
+
+    // Non-revocation HTTP error (e.g. 500 from Microsoft, network timeout
+    // handled above). Parse error_description from the JSON body when present
+    // — it is more readable than the raw error string.
+    let detail = body;
+    try {
+      const parsed = JSON.parse(body) as { error_description?: string };
+      if (typeof parsed.error_description === 'string') {
+        detail = parsed.error_description;
+      }
+    } catch { /* body was not JSON — use raw text as-is */ }
+
+    throw new Error(`Token refresh failed (HTTP ${response.status}): ${detail}`);
   }
 
   const data = (await response.json()) as TokenResponse;
